@@ -60,6 +60,8 @@ class BikeControl(
     private var requestedResistance = 0f
     private var expectedResistance: Int? = null
     private var commandTime = 0L
+    /** When the trim last wrote a level (see TRIM_DWELL_MS). */
+    private var lastTrimWriteAt = 0L
     private var ackTimeoutMs = ACK_TIMEOUT_MS
     private var previousTick = 0L
     private var simBase = 0f
@@ -427,7 +429,7 @@ class BikeControl(
                     // 6 W near 160 W but 13 W near 345 W, so a fixed 3 W band hunted at high power.
                     val level = requestedResistance.roundToInt().coerceIn(0, 99)
                     val cadence = cadenceAverage ?: reading.cadence
-                    val wattsPerLevel = (powerModel.wattsAt(level + 1, cadence) - powerModel.wattsAt(level, cadence)).coerceAtLeast(1f)
+                    val wattsPerLevel = powerModel.wattsPerLevel(level, cadence)
                     val band = maxOf(MIN_DEADBAND_WATTS, DEADBAND_LEVEL_FRACTION * wattsPerLevel)
                     lastFiltered = power
                     lastError = error
@@ -435,8 +437,13 @@ class BikeControl(
                     // Trim in levels per watt of error scaled to the local watts per level, so the loop is as calm at
                     // 362 W (~13 W/level) as at 165 W (~6 W/level). Unscaled it hunted 52<->57 on Nov 21 efforts
                     // (322-413 W at a steady 100 rpm) while the same gain was smooth at endurance power.
-                    requestedResistance + if (abs(error) <= band) 0f
-                        else state.value.gain * error * dt / .1f * (TRIM_REF_WATTS_PER_LEVEL / wattsPerLevel)
+                    // Scaled down at high power only, never up: a small local slope must not multiply the gain.
+                    // After a level change the reading needs a moment (2 s filter, ~0.4 s report lag) before it
+                    // shows that level: a trim stepping again on the old reading went 42->43->44 within a second and
+                    // never tried 43 (Nov 29, 165 W after the Pause). Big misses still act at once.
+                    val dwell = clock() - lastTrimWriteAt < TRIM_DWELL_MS && abs(error) < TRIM_DWELL_MAX_LEVELS * wattsPerLevel
+                    requestedResistance + if (abs(error) <= band || dwell) 0f
+                        else state.value.gain * error * dt / .1f * (TRIM_REF_WATTS_PER_LEVEL / wattsPerLevel).coerceAtMost(1f)
                 }
             }
             ControlMode.Simulation -> simBase + simulation.resistanceOffset(state.value.inclineSensitivity) + state.value.shiftOffset
@@ -456,6 +463,8 @@ class BikeControl(
                 else -> state.value.mode.name.lowercase()
             })
             if (!writeResistance(next)) { stop("Resistance command failed"); return }
+            // A trim step starts the next level fresh: no leftover fraction carrying it on past the level just written.
+            if (!jump && state.value.mode == ControlMode.Erg) { lastTrimWriteAt = clock(); requestedResistance = next.toFloat() }
             ackTimeoutMs = ACK_TIMEOUT_MS + if (jump) abs(next - reading.resistance) * ACK_MS_PER_LEVEL else 0L
             expectedResistance = next
             commandTime = clock()
@@ -662,8 +671,12 @@ class BikeControl(
         // ERG holds within half a resistance level's watts, never less than 3 W.
         const val DEADBAND_LEVEL_FRACTION = .5f
         const val MIN_DEADBAND_WATTS = 3f
-        // Watts per level at which the trim gain is as tuned (endurance power, ~165 W at 90 rpm).
-        const val TRIM_REF_WATTS_PER_LEVEL = 6f
+        // Watts per level at which the trim gain is as tuned (endurance power, ~165 W at 90 rpm), on the seed-slope
+        // estimate PowerModel.wattsPerLevel (~9.5 W there; the old learned-difference estimate read ~6 W).
+        const val TRIM_REF_WATTS_PER_LEVEL = 9.5f
+        // After a trim step, the reading settles this long before the trim acts again (misses under 2 levels).
+        const val TRIM_DWELL_MS = 2500L
+        const val TRIM_DWELL_MAX_LEVELS = 2f
         const val CADENCE_AVERAGE_S = 5f
         const val STEADY_AFTER_CHANGE_MS = 8000L
         const val ACK_TIMEOUT_MS = 1500L

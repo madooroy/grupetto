@@ -59,4 +59,52 @@ class ErgHuntTest {
         assertTrue("first effort lands heavy: $landings", landings[0].first > landings[0].second)
         assertTrue("later efforts land where they hold: $landings", landings.drop(1).all { it.first == it.second })
     }
+
+    /** A bike whose levels 42/43/44 give 155/164/172 W at 90 rpm (Nov 29 after the Pause), reading 0.4 s late. */
+    private fun nov29Watts(cadence: Float): Float {
+        val shown = history.lastOrNull { it.first <= now - 400 }?.second ?: level
+        val at90 = when (shown) { 42 -> 155f; 43 -> 164f; 44 -> 172f; else -> PowerModel.seedWatts(shown) * 1.03f }
+        return at90 * (cadence / 90f).pow(1.7f)
+    }
+
+    /** Rides [seconds] on [bike]; returns the level moves in it. */
+    private fun rideOn(seconds: Int, cadence: Float, bike: (Float) -> Float): Int {
+        var moves = 0; var last = level
+        repeat(seconds * 10) { i ->
+            now += 100
+            history.addLast(now to level); while (history.size > 40) history.removeFirst()
+            if (i % 2 == 0) control.acceptSample(BikeSample(bike(cadence), cadence, level, now))
+            control.tick()
+            if (level != last) moves++
+            last = level
+        }
+        return moves
+    }
+
+    @Test fun holdAt165OnAnUnevenlyLearnedMapSettlesOnTheMiddleLevel() {
+        // Nov 29: the model had learned 43 high (172 W) and 44 barely above it, so the hold band and trim gain at
+        // 43/44 were sized for ~1-3 W per level. The trim went 42->43->44 within a second and back, every ~15 s,
+        // 153-174 W for two minutes, never resting on 43 (164 W).
+        control.powerModel.learn(42, 155f, 90f); control.powerModel.learn(43, 172f, 90f); control.powerModel.learn(44, 174f, 90f)
+        level = 44
+        rideOn(2, 90f, ::nov29Watts); assertEquals(1, cmd(0).result)
+        target(165)
+        rideOn(20, 90f, ::nov29Watts)
+        val moves = rideOn(120, 90f, ::nov29Watts)
+        assertEquals("settled level", 43, level)
+        assertTrue("hunting at 165 W: $moves moves in 2 min", moves <= 2)
+    }
+
+    @Test fun aTargetBetweenTwoLevelsTakesTheCloserOne() {
+        // Nov 29 last effort: 390 W at 103 rpm. Level 55 gave ~381 W, 56 about 397; a learned slope of ~22 W/level
+        // made the hold band ~11 W, so 9-11 W short sat inside it at 55 for 40 s.
+        control.powerModel.learn(55, 381f / (103f / 90f).pow(1.7f), 90f)
+        control.powerModel.learn(56, 403f / (103f / 90f).pow(1.7f), 90f)
+        level = 55
+        rideOn(10, 103f) { c -> PowerModel.seedWatts(history.lastOrNull { it.first <= now - 400 }?.second ?: level) * 1.005f * (c / 90f).pow(1.7f) }
+        assertEquals(1, cmd(0).result)
+        target(390)
+        rideOn(15, 103f) { c -> PowerModel.seedWatts(history.lastOrNull { it.first <= now - 400 }?.second ?: level) * 1.005f * (c / 90f).pow(1.7f) }
+        assertEquals("level after 15 s at 390 W", 56, level)
+    }
 }

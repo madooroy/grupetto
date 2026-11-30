@@ -85,6 +85,18 @@ class PowerModel {
         return if (abs(wattsAt(below, cadence) - watts) <= abs(wattsAt(above, cadence) - watts)) below else above
     }
 
+    /**
+     * Watts one level up from [level] adds at [cadence]: the seed curve's slope there, scaled by how far this bike
+     * runs from the seed at that level. Not the difference of two learned levels: those are learned minutes apart
+     * (bike warming, cadence drifting), and on Nov 29 they put 17 W between 42 and 43 but under 3 W between 43 and
+     * 44 (real: ~9 W each), which sized the hold band and the trim gain wrong and hunted 42<->44 at 165 W.
+     */
+    fun wattsPerLevel(level: Int, cadence: Float): Float {
+        val l = level.coerceIn(0, 99)
+        val scale = (wattsAt90(l) / seedWatts(l)).coerceIn(1 / MAX_CORRECTION, MAX_CORRECTION)
+        return ((seedWatts(l + 1) - seedWatts(l)) * scale * (cadence / REFERENCE_CADENCE).pow(CADENCE_EXPONENT)).coerceAtLeast(1f)
+    }
+
     fun isLearned(level: Int) = level in 0..100 && !learned[level].isNaN()
     @Suppress("unused") fun error(level: Int, power: Float, cadence: Float) = abs(normalize(power, cadence) - wattsAt90(level))
 }
