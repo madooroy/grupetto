@@ -62,6 +62,13 @@ class BikeControl(
     private var commandTime = 0L
     /** When the trim last wrote a level (see TRIM_DWELL_MS). */
     private var lastTrimWriteAt = 0L
+    /** Whether the trim's current miss is under TRIM_DWELL_MAX_LEVELS levels (set each trim tick). */
+    private var trimSmallMiss = false
+    // The level the trim last stepped away from, and how far off the target it was there (see TRIM_REVERSAL_MS).
+    private var trimLeftLevel = -1
+    private var trimLeftMiss = 0f
+    private var trimLeftTarget = 0
+    private var trimLeftAt = 0L
     private var ackTimeoutMs = ACK_TIMEOUT_MS
     private var previousTick = 0L
     private var simBase = 0f
@@ -441,7 +448,8 @@ class BikeControl(
                     // After a level change the reading needs a moment (2 s filter, ~0.4 s report lag) before it
                     // shows that level: a trim stepping again on the old reading went 42->43->44 within a second and
                     // never tried 43 (Nov 29, 165 W after the Pause). Big misses still act at once.
-                    val dwell = clock() - lastTrimWriteAt < TRIM_DWELL_MS && abs(error) < TRIM_DWELL_MAX_LEVELS * wattsPerLevel
+                    trimSmallMiss = abs(error) < TRIM_DWELL_MAX_LEVELS * wattsPerLevel
+                    val dwell = clock() - lastTrimWriteAt < TRIM_DWELL_MS && trimSmallMiss
                     requestedResistance + if (abs(error) <= band || dwell) 0f
                         else state.value.gain * error * dt / .1f * (TRIM_REF_WATTS_PER_LEVEL / wattsPerLevel).coerceAtMost(1f)
                 }
@@ -462,9 +470,30 @@ class BikeControl(
                 state.value.mode == ControlMode.Erg -> "trim err=${lastError?.let(::f1)} band=${lastBand?.let(::f1)} filt=${lastFiltered?.let(::f1)}"
                 else -> state.value.mode.name.lowercase()
             })
+            val trimStep = !jump && state.value.mode == ControlMode.Erg
+            val miss = abs(lastError ?: 0f)
+            // Stepping back to the level just left, for the same target: stay on whichever of the two missed by less.
+            // The hold band is half the seed curve's slope, so where this bike's real step is bigger (150 W at 42,
+            // 164 W at 43, target 157) both levels sit outside it and the trim flipped 42<->43 every ~6 s
+            // (Fable review, Nov 30). A miss that has grown past the one left behind (cadence moved) still steps.
+            if (trimStep && next == trimLeftLevel && state.value.targetWatts == trimLeftTarget &&
+                clock() - trimLeftAt < TRIM_REVERSAL_MS && miss <= trimLeftMiss) {
+                requestedResistance = reading.resistance.toFloat()
+                return
+            }
             if (!writeResistance(next)) { stop("Resistance command failed"); return }
-            // A trim step starts the next level fresh: no leftover fraction carrying it on past the level just written.
-            if (!jump && state.value.mode == ControlMode.Erg) { lastTrimWriteAt = clock(); requestedResistance = next.toFloat() }
+            if (trimStep) {
+                // Only a small miss is remembered: it has had TRIM_DWELL_MS at its level, while a big one is read
+                // on the way past (kept, it held an overshoot at 60 for a minute against 59).
+                trimLeftLevel = if (trimSmallMiss) reading.resistance else -1
+                trimLeftMiss = miss; trimLeftTarget = state.value.targetWatts; trimLeftAt = clock()
+                lastTrimWriteAt = clock()
+                // A small trim step starts the next level fresh, half a level from stepping either way. Only small
+                // ones: snapping on every write made each further level cost half the integral, so a big miss moved
+                // 5 levels/s past the 3/s limit and an external-meter drop 362 -> 165 W ran on to level 34 (89 W)
+                // instead of 39 (Fable review, Nov 30).
+                if (trimSmallMiss) requestedResistance = next.toFloat()
+            }
             ackTimeoutMs = ACK_TIMEOUT_MS + if (jump) abs(next - reading.resistance) * ACK_MS_PER_LEVEL else 0L
             expectedResistance = next
             commandTime = clock()
@@ -678,6 +707,8 @@ class BikeControl(
         // After a trim step, the reading settles this long before the trim acts again (misses under 2 levels).
         const val TRIM_DWELL_MS = 2500L
         const val TRIM_DWELL_MAX_LEVELS = 2f
+        // How long the trim remembers the level it stepped away from, before it may step back on an equal or smaller miss.
+        const val TRIM_REVERSAL_MS = 60_000L
         const val CADENCE_AVERAGE_S = 5f
         const val STEADY_AFTER_CHANGE_MS = 8000L
         const val ACK_TIMEOUT_MS = 1500L

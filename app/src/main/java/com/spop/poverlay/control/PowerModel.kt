@@ -20,6 +20,9 @@ class PowerModel {
         const val REFERENCE_CADENCE = 90f
         private const val LEARN_RATE = .2f
         private const val MAX_CORRECTION = 1.5f
+        // From this level up the seed slope is floored at MIN_TOP_SLOPE_WATTS per level at 90 RPM (Fable review, Nov 30).
+        private const val FLAT_TOP_LEVEL = 90
+        private const val MIN_TOP_SLOPE_WATTS = 3f
 
         /** Seed watts at 90 RPM: exp(1.45091 + 0.108422·r − 0.000564·r²); per-level bias within ~4 W for levels 43–64. */
         fun seedWatts(level: Int): Float {
@@ -94,7 +97,11 @@ class PowerModel {
     fun wattsPerLevel(level: Int, cadence: Float): Float {
         val l = level.coerceIn(0, 99)
         val scale = (wattsAt90(l) / seedWatts(l)).coerceIn(1 / MAX_CORRECTION, MAX_CORRECTION)
-        return ((seedWatts(l + 1) - seedWatts(l)) * scale * (cadence / REFERENCE_CADENCE).pow(CADENCE_EXPONENT)).coerceAtLeast(1f)
+        // The seed curve flattens from level 93 and turns down at 96 (slope zero or negative): keep a usable slope
+        // at the top. Low levels keep their true small steps (under 3 W below level 22).
+        val seedSlope = seedWatts(l + 1) - seedWatts(l)
+        val slope = if (l >= FLAT_TOP_LEVEL) seedSlope.coerceAtLeast(MIN_TOP_SLOPE_WATTS) else seedSlope
+        return (slope * scale * (cadence / REFERENCE_CADENCE).pow(CADENCE_EXPONENT)).coerceAtLeast(1f)
     }
 
     fun isLearned(level: Int) = level in 0..100 && !learned[level].isNaN()
