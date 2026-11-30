@@ -53,6 +53,8 @@ fun ConfigurationPage(viewModel: ConfigurationViewModel) {
     val dirconStatus by viewModel.dirConStatus.collectAsStateWithLifecycle()
     val appConnected by viewModel.appConnected.collectAsStateWithLifecycle(initialValue = false)
     val ant by viewModel.antPlusTxEnabled.collectAsStateWithLifecycle()
+    // Tablet build: the room temperature for the Bike+ flywheel estimate sits in Trainer tuning too.
+    val roomTemperature by viewModel.flywheelTemperature.collectAsStateWithLifecycle()
     val running by viewModel.isOverlayRunning.collectAsStateWithLifecycle()
     val background by viewModel.backgroundLocationGranted.collectAsStateWithLifecycle()
     val hr by viewModel.hrConnectedDevice.collectAsStateWithLifecycle()
@@ -179,7 +181,8 @@ fun ConfigurationPage(viewModel: ConfigurationViewModel) {
                                         Text("A connected training app sets the mode by itself. Pick one here only to ride without an app; the sliders change how it feels.",
                                             fontSize = 13.sp, color = Color(0xFF9EAEC0))
                                         TrainerControls(bike, viewModel::startErg, viewModel::startSimulation,
-                                            viewModel::stopBikeControl, viewModel::setBikeResistance, viewModel::setBikeTuning)
+                                            viewModel::stopBikeControl, viewModel::setBikeResistance, viewModel::setBikeTuning,
+                                            roomTemperature.roomFahrenheit, viewModel::setRoomTemperature)
                                     }
                                     "power" -> {
                                         CalibrationSensorSummary(

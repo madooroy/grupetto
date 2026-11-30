@@ -2,7 +2,6 @@ package com.spop.poverlay.control
 
 import org.junit.Assert.*
 import org.junit.Test
-import kotlin.math.exp
 import kotlin.math.pow
 
 class ErgStopKnobTest {
@@ -10,11 +9,11 @@ class ErgStopKnobTest {
     private var resistance = 40
     private val writes = mutableListOf<Int>()
     private val lines = mutableListOf<String>()
-    private val control = BikeControl(true, { now }) { writes.add(it); resistance = it; true }.apply {
+    private val control = BikeControl(true, { now }) { writes.add(it); resistance = it; true }.atTestRamp().apply {
         trace = { lines.add("[$now] $it") }
     }
     private fun watts(cadence: Float) =
-        (exp(1.491016 + 0.108267 * resistance - 0.000584 * resistance * resistance) * (cadence / 90.0).pow(1.7)).toFloat()
+        PowerModel.seedWatts(resistance) * (cadence / 90f).pow(1.7f)
     private fun ride(ms: Int, cadence: Float, power: Float? = null) {
         var t = 0
         while (t < ms) {
@@ -23,7 +22,7 @@ class ErgStopKnobTest {
             control.tick()
         }
     }
-    private fun laggingBike(): BikeControl = BikeControl(true, { now }) { writes.add(it); true }.apply {
+    private fun laggingBike(): BikeControl = BikeControl(true, { now }) { writes.add(it); true }.atTestRamp().apply {
         trace = { lines.add("[$now] $it") }
     }
     private fun settle(bike: BikeControl, level: Int) =

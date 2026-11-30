@@ -29,7 +29,15 @@ class PelotonBikePlusSensorInterface(val context: Context, controlSupported: Boo
     @Volatile private var activeSensor: BikePlusCombinedSensor? = null
     override val bikeControl = com.spop.poverlay.control.BikeControl(
         controlSupported, android.os.SystemClock::elapsedRealtime
-    ) { activeSensor?.setResistance(it) == true }.apply {
+    ) { level ->
+        // Debug builds: the motor trace polls 4x as often against the same bike service; flag slow writes.
+        val started = android.os.SystemClock.elapsedRealtime()
+        val ok = activeSensor?.setResistance(level) == true
+        val took = android.os.SystemClock.elapsedRealtime() - started
+        if (com.spop.poverlay.BuildConfig.DEBUG && took > 20)
+            timber.log.Timber.tag("ErgTrace").d("write slow level=%d ms=%d ok=%s", level, took, ok)
+        ok
+    }.apply {
         // Debug builds log every ERG input and decision under the "ErgTrace" logcat tag.
         if (com.spop.poverlay.BuildConfig.DEBUG) trace = { timber.log.Timber.tag("ErgTrace").d(it) }
     }
@@ -44,6 +52,23 @@ class PelotonBikePlusSensorInterface(val context: Context, controlSupported: Boo
         }
     }
 
+    // Experimental flywheel temperature estimate (doudar's disc/hub model), fed from the bike's reported watts so it
+    // also runs on the Bike+ and CrossTrainer, which have no calibration screen. Debug builds log it once a second.
+    private val flywheelTemperature =
+        (context.applicationContext as? com.spop.poverlay.GrupettoApplication)?.grupettoCalibration?.flywheelTemperature
+    private var flywheelTracedAt = 0L  // not MIN_VALUE: now - MIN_VALUE overflows negative and the line never logs
+    private fun observeFlywheel(sample: com.spop.poverlay.control.BikeSample?) {
+        val tracker = flywheelTemperature ?: return
+        val now = android.os.SystemClock.elapsedRealtime()
+        tracker.observeNativeWatts(now, sample?.power?.toDouble() ?: Double.NaN)
+        if (com.spop.poverlay.BuildConfig.DEBUG && now - flywheelTracedAt >= 1000) {
+            flywheelTracedAt = now
+            val state = tracker.state.value
+            timber.log.Timber.tag("ErgTrace").d("thermal disc=%.1fF hub=%.1fF room=%.1fF watts=%s level=%s",
+                state.fahrenheit, state.hubCelsius * 1.8 + 32, state.roomFahrenheit, sample?.power, sample?.resistance)
+        }
+    }
+
     fun stop() {
         bikeControl.stop()
         job.cancel()
@@ -53,7 +78,16 @@ class PelotonBikePlusSensorInterface(val context: Context, controlSupported: Boo
         try {
             val binding = getV2Binder(context)
             try {
-                val sensor = BikePlusCombinedSensor(binding.binder, bikeControl::acceptSample)
+                val sensor = BikePlusCombinedSensor(binding.binder, onSample = { sample ->
+                    bikeControl.acceptSample(sample)
+                    observeFlywheel(sample)
+                }, motorTrace = if (com.spop.poverlay.BuildConfig.DEBUG) { data ->
+                    // Debug builds: every 50 ms poll, to see whether the motor moves smoothly or in steps
+                    // (the target echo alone cannot show it). cur = currentResistance, tgt = targetResistance.
+                    timber.log.Timber.tag("ErgTrace").d("motor stepper=%d cur=%d tgt=%d power=%.1f rpm=%d",
+                        data.stepperMotorPosition, data.currentResistance, data.targetResistance,
+                        data.power / 100.0, data.rpm)
+                } else null)
                 activeSensor = sensor
                 try {
                     sensor.start()
