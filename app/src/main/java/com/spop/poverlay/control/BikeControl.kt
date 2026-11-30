@@ -671,9 +671,10 @@ class BikeControl(
         // ERG holds within half a resistance level's watts, never less than 3 W.
         const val DEADBAND_LEVEL_FRACTION = .5f
         const val MIN_DEADBAND_WATTS = 3f
-        // Watts per level at which the trim gain is as tuned (endurance power, ~165 W at 90 rpm), on the seed-slope
-        // estimate PowerModel.wattsPerLevel (~9.5 W there; the old learned-difference estimate read ~6 W).
-        const val TRIM_REF_WATTS_PER_LEVEL = 9.5f
+        // Watts per level at which the trim gain is as tuned (Nov 21). Kept at 6 with the seed-slope estimate: on a
+        // smooth map the old learned-difference estimate gave the same slopes, so the tuned gains are unchanged
+        // (9.5 made every trim 1.6x stronger and brought back the Nov 21 hunting at 362 W).
+        const val TRIM_REF_WATTS_PER_LEVEL = 6f
         // After a trim step, the reading settles this long before the trim acts again (misses under 2 levels).
         const val TRIM_DWELL_MS = 2500L
         const val TRIM_DWELL_MAX_LEVELS = 2f
