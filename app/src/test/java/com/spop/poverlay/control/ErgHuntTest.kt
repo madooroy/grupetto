@@ -107,4 +107,74 @@ class ErgHuntTest {
         rideOn(15, 103f) { c -> PowerModel.seedWatts(history.lastOrNull { it.first <= now - 400 }?.second ?: level) * 1.005f * (c / 90f).pow(1.7f) }
         assertEquals("level after 15 s at 390 W", 56, level)
     }
+
+    @Test fun externalMeterDropDoesNotRunOnPastTheTarget() {
+        // Fable review, Nov 30: with an external meter every target change is trimmed (no modeled jump). Snapping the
+        // requested level on every trim write halved the integral each further level cost: 362 -> 165 W ran down at
+        // 5 levels/s to level 34 (89 W), then back up past the target to 46. Unsnapped it turns at 39 and walks to 44.
+        val bike = { c: Float -> PowerModel.seedWatts(history.lastOrNull { it.first <= now - 400 }?.second ?: level) * (c / 90f).pow(1.7f) }
+        val metered = { c: Float -> bike(c).also { control.useExternalPower(com.spop.poverlay.sensor.power.ExternalPowerReading(it.toInt(), now, "a")) } }
+        rideOn(2, 90f, metered); assertEquals(1, cmd(0).result)
+        target(165); rideOn(60, 90f, metered)
+        target(362); rideOn(30, 95f, metered)
+        // A miss read on the way past a level is not remembered: it once held the overshoot at 60 against 57.
+        assertEquals("362 W at 95 rpm", 362f, bike(95f), 8f)
+        target(165)
+        var lowest = level; var lowestAt = 0; val levels = mutableListOf<Int>(); val movedAt = mutableListOf<Long>()
+        repeat(300) { i ->
+            val before = level
+            now += 100
+            history.addLast(now to level); while (history.size > 40) history.removeFirst()
+            if (i % 2 == 0) control.acceptSample(BikeSample(metered(90f), 90f, level, now))
+            control.tick()
+            if (level != before) movedAt += now
+            levels += level
+            if (level < lowest) { lowest = level; lowestAt = i }
+        }
+        assertEquals(ControlMode.Erg, control.state.value.mode)
+        assertTrue("ran on past the target: lowest level $lowest, settled $level", lowest >= level - 5)
+        assertTrue("came back past the target: ${levels.drop(lowestAt).maxOrNull()} over $level", levels.drop(lowestAt).all { it <= level })
+        // RESISTANCE_RATE: ten levels take 3.3 s (snapped on every write they took 2 s).
+        assertTrue("trim faster than 3 levels/s: ten levels in ${movedAt[10] - movedAt[0]} ms", movedAt[10] - movedAt[0] >= 3000)
+    }
+
+    @Test fun aRealStepBiggerThanTheSeedSlopeDoesNotFlipBetweenItsTwoLevels() {
+        // Fable review, Nov 30: a bike whose step from 42 to 43 is 14 W (150 -> 164 W) where the seed says 9.3. With
+        // the target between them (157 W) both levels miss by 7 W, outside the 4.7 W band: 42<->43 every ~6 s.
+        val bike = { c: Float ->
+            val shown = history.lastOrNull { it.first <= now - 400 }?.second ?: level
+            (PowerModel.seedWatts(shown) + if (shown >= 43) 5f else 0f) * (c / 90f).pow(1.7f)
+        }
+        rideOn(2, 90f, bike); assertEquals(1, cmd(0).result)
+        target(157); rideOn(60, 90f, bike)
+        val moves = rideOn(120, 90f, bike)
+        assertTrue("on one of the two levels: $level", level == 42 || level == 43)
+        assertTrue("flipping between 42 and 43: $moves moves in 2 min", moves <= 4)
+    }
+
+    @Test fun bikesWithUnevenLevelsHoldWithoutHunting() {
+        // Fable review, Nov 30: bikes whose levels run up to 4 W off the seed curve (the bias the seed fit itself
+        // shows), each at its own target and cadence. Before the reversal check about 1 in 15 hunted.
+        val random = java.util.Random(7)
+        val hunting = (1..60).mapNotNull { run ->
+            val ride = ErgHuntTest()
+            val bias = FloatArray(101) { random.nextFloat() * 8f - 4f }
+            val watts = 120 + random.nextInt(280); val cadence = 80f + random.nextInt(25)
+            val bike = { c: Float -> (PowerModel.seedWatts(ride.history.lastOrNull { it.first <= ride.now - 400 }?.second ?: ride.level) +
+                bias[ride.history.lastOrNull { it.first <= ride.now - 400 }?.second ?: ride.level]) * (c / 90f).pow(1.7f) }
+            ride.rideOn(2, cadence, bike); ride.cmd(0)
+            ride.target(150); ride.rideOn(30, cadence, bike)
+            ride.target(watts); ride.rideOn(60, cadence, bike)
+            val moves = ride.rideOn(120, cadence, bike)
+            if (moves > 4) "bike $run: $watts W at $cadence rpm, $moves moves" else null
+        }
+        assertTrue("hunting (over 4 moves in 2 min): $hunting", hunting.isEmpty())
+    }
+
+    @Test fun theTopLevelsKeepAUsableSlope() {
+        // The seed curve turns down at level 96: its slope there floored the watts per level at 1.
+        val model = PowerModel()
+        assertTrue((93..99).all { model.wattsPerLevel(it, 90f) >= 3f })
+        assertEquals(PowerModel.seedWatts(11) - PowerModel.seedWatts(10), model.wattsPerLevel(10, 90f), .01f)
+    }
 }
