@@ -128,6 +128,7 @@ class BikeControl(
     private var catchUpTarget: Int? = null
     /** Since when the trim has missed by a catch-up-sized margin (0 = not missing). */
     private var catchUpMissSince = 0L
+    private var catchUpMissSign = 0
 
     /**
      * Debug trace of what ERG control sees and decides: controller commands, target changes
@@ -412,6 +413,7 @@ class BikeControl(
                         })
                     catchUpTarget = if (level != null) targetWatts else null
                     catchUpMissSince = 0L
+                    catchUpMissSign = 0
                     if (level != null) {
                         startJump(level, reading)
                         return
@@ -454,19 +456,34 @@ class BikeControl(
                     // came 4 s into pedaling at 75 rpm on level 48 (163 W), cadence went on to 88 rpm, and the trim took
                     // 23 s to walk 48 -> 42. Once cadence is steady and the miss has held CATCH_UP_HOLD_MS, jump once
                     // to the modeled level, as a big target change would have.
+                    // Steady means now, not only past spin-up: a rider fading or surging moves the miss while the 5 s
+                    // average lags, and a jump sized from it would chase the change. The miss must also keep its sign.
                     val bigMiss = abs(error) >= FEED_FORWARD_MIN_WATTS && abs(error) > CATCH_UP_MIN_LEVELS * wattsPerLevel
-                    if (catchUpTarget == targetWatts || external != null || spinningUp() ||
-                        (cadenceAverage ?: 0f) < MODEL_MIN_CADENCE || !bigMiss) catchUpMissSince = 0L
-                    else if (catchUpMissSince == 0L) catchUpMissSince = clock()
-                    else if (clock() - catchUpMissSince >= CATCH_UP_HOLD_MS) {
-                        catchUpTarget = targetWatts
+                    val avg = cadenceAverage ?: 0f
+                    val missSign = if (error > 0) 1 else -1
+                    if (catchUpTarget == targetWatts || external != null || spinningUp() || avg < MODEL_MIN_CADENCE ||
+                        abs(reading.cadence - avg) > CATCH_UP_STEADY_RPM || !bigMiss || missSign != catchUpMissSign) {
+                        catchUpMissSince = 0L
+                        catchUpMissSign = missSign
+                    }
+                    if (catchUpTarget != targetWatts && bigMiss && catchUpMissSince == 0L &&
+                        external == null && !spinningUp() && avg >= MODEL_MIN_CADENCE && abs(reading.cadence - avg) <= CATCH_UP_STEADY_RPM)
+                        catchUpMissSince = clock()
+                    else if (catchUpMissSince != 0L && clock() - catchUpMissSince >= CATCH_UP_HOLD_MS) {
                         catchUpMissSince = 0L
                         val modeled = powerModel.nearestLevelFor(targetWatts.toFloat(), cadence)?.coerceAtMost(FEED_FORWARD_MAX_LEVEL)
-                        // Only a jump the way the miss points, and more than a trim step away.
+                        // Only a jump the way the miss points, and more than a trim step away. A rise needs a working
+                        // cadence and goes at most CATCH_UP_MAX_RISE_LEVELS: a grinding rider is left to the 3 levels/s trim.
                         val catchUp = modeled?.takeIf { (it - reading.resistance) * error > 0 && abs(it - reading.resistance) >= 2 }
-                        trace?.invoke("catch-up target=$targetWatts filt=${f1(power)} err=${f1(error)} level=${reading.resistance}" +
-                            " cad=${f1(cadence)} action=" + (catchUp?.let { "jump to=$it rate=${state.value.rampRate}/s" } ?: "trim(model at=$modeled)"))
-                        if (catchUp != null) { startJump(catchUp, reading); return }
+                            ?.let { if (it > reading.resistance) if (avg < CATCH_UP_RISE_MIN_CADENCE) null
+                                else minOf(it, reading.resistance + CATCH_UP_MAX_RISE_LEVELS) else it }
+                        // The one shot is spent only by a jump; otherwise the miss is watched again from now.
+                        if (catchUp != null) {
+                            catchUpTarget = targetWatts
+                            trace?.invoke("catch-up target=$targetWatts filt=${f1(power)} err=${f1(error)} level=${reading.resistance}" +
+                                " cad=${f1(cadence)} model=$modeled jump to=$catchUp rate=${state.value.rampRate}/s")
+                            startJump(catchUp, reading); return
+                        }
                     }
                     trimSmallMiss = abs(error) < TRIM_DWELL_MAX_LEVELS * wattsPerLevel
                     val dwell = clock() - lastTrimWriteAt < TRIM_DWELL_MS && trimSmallMiss
@@ -748,6 +765,11 @@ class BikeControl(
         // gets one modeled jump per target; smaller ones are left to the trim.
         const val CATCH_UP_MIN_LEVELS = 1.5f
         const val CATCH_UP_HOLD_MS = 1500L
+        // The reading must stay this close to the 5 s cadence average through the hold.
+        const val CATCH_UP_STEADY_RPM = 3f
+        // An upward catch-up needs this cadence and goes at most this many levels.
+        const val CATCH_UP_RISE_MIN_CADENCE = 60f
+        const val CATCH_UP_MAX_RISE_LEVELS = 5
         // How long the trim remembers the level it stepped away from, before it may step back on an equal or smaller miss.
         const val TRIM_REVERSAL_MS = 60_000L
         const val CADENCE_AVERAGE_S = 5f

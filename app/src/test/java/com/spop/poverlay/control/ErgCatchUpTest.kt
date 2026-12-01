@@ -97,4 +97,38 @@ class ErgCatchUpTest {
         assertTrue("jumped on arrival: $trace", trace.any { it.startsWith("target") && "jump to=" in it })
         assertEquals("no catch-up after a jump: $trace", 0, trace.count { it.startsWith("catch-up") })
     }
+
+    /** Riding steadily at 90 rpm on a small-change target, then cadence goes to [after] by [fade] s and is held. */
+    private fun steadyThenCadence(after: Float, fade: Float): Int {
+        level = levelFor(165f, 90f)
+        ride(2) { 0f }
+        assertEquals(1, cmd(0).result)
+        ride(20) { 90f }
+        target(165)                                    // within 15 W: no jump on arrival
+        ride(10) { 90f }
+        val start = level
+        ride(30) { t -> if (t < fade) 90f + (after - 90f) * t / fade else after }
+        return start
+    }
+
+    @Test fun aFadingCadenceIsNotChasedWithAJump() {
+        steadyThenCadence(60f, 12f)
+        val jumps = trace.filter { it.startsWith("catch-up") }
+        val fadeEnd = trace.indexOfFirst { it.startsWith("catch-up") }
+        // Any catch-up comes once the fade has ended (cadence steady again), never during it.
+        assertTrue("caught up while cadence was still falling: $jumps", jumps.isEmpty() ||
+            jumps.all { Regex("cad=([0-9.]+)").find(it)!!.groupValues[1].toFloat() <= 63f })
+    }
+
+    @Test fun anUpwardCatchUpNeverRisesMoreThanTheCap() {
+        val start = steadyThenCadence(65f, 1f)
+        // The trim usually gets there first (the 5 s average must settle near 65 rpm before a catch-up); any that fires is capped.
+        val ups = trace.filter { it.startsWith("catch-up") }.map { Regex("level=([0-9]+).*jump to=([0-9]+)").find(it)!!.groupValues }
+        assertTrue("rose past the cap from $start: $ups", ups.all { it[2].toInt() - it[1].toInt() <= BikeControl.CATCH_UP_MAX_RISE_LEVELS })
+    }
+
+    @Test fun aGrindingRiderGetsNoUpwardCatchUp() {
+        steadyThenCadence(55f, 1f)
+        assertEquals("upward catch-up at 55 rpm: $trace", 0, trace.count { it.startsWith("catch-up") })
+    }
 }
