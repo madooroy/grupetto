@@ -16,9 +16,11 @@ class ErgCatchUpTest {
     private val history = ArrayDeque<Pair<Long, Int>>()
     private val control = BikeControl(true, { now }) { level = it; true }
     private val trace = mutableListOf<String>()
+    /** When each catch-up happened (test clock). */
+    private val catchUpAt = mutableListOf<Long>()
 
     init {
-        control.trace = { trace += it }
+        control.trace = { trace += it; if (it.startsWith("catch-up")) catchUpAt += now }
         // The Dec 1 trim walked ~0.45 levels/s at a 25 W miss (wattsPerLevel ~10.8): about this gain.
         control.tune(2, .003f)
     }
@@ -98,33 +100,40 @@ class ErgCatchUpTest {
         assertEquals("no catch-up after a jump: $trace", 0, trace.count { it.startsWith("catch-up") })
     }
 
-    /** Riding steadily at 90 rpm on a small-change target, then cadence goes to [after] by [fade] s and is held. */
-    private fun steadyThenCadence(after: Float, fade: Float): Int {
-        level = levelFor(165f, 90f)
+    /**
+     * Riding steadily at 90 rpm on a small-change target, then cadence goes to [after] over [fade] s and is held.
+     * Returns (level when the change began, time the change ended).
+     */
+    private fun steadyThenCadence(after: Float, fade: Float, watts: Int = 165): Pair<Int, Long> {
+        level = levelFor(watts.toFloat(), 90f)
         ride(2) { 0f }
         assertEquals(1, cmd(0).result)
         ride(20) { 90f }
-        target(165)                                    // within 15 W: no jump on arrival
+        target(watts)                                  // within 15 W: no jump on arrival
         ride(10) { 90f }
         val start = level
-        ride(30) { t -> if (t < fade) 90f + (after - 90f) * t / fade else after }
-        return start
+        val fadeEnd = now + (fade * 1000).toLong()
+        ride(40) { t -> if (t < fade) 90f + (after - 90f) * t / fade else after }
+        return start to fadeEnd
     }
 
     @Test fun aFadingCadenceIsNotChasedWithAJump() {
-        steadyThenCadence(60f, 12f)
-        val jumps = trace.filter { it.startsWith("catch-up") }
-        val fadeEnd = trace.indexOfFirst { it.startsWith("catch-up") }
-        // Any catch-up comes once the fade has ended (cadence steady again), never during it.
-        assertTrue("caught up while cadence was still falling: $jumps", jumps.isEmpty() ||
-            jumps.all { Regex("cad=([0-9.]+)").find(it)!!.groupValues[1].toFloat() <= 63f })
+        val (_, fadeEnd) = steadyThenCadence(60f, 12f)
+        // Steady again only from fadeEnd: the hold (1.5 s of steady cadence) can't complete before it.
+        assertTrue("caught up during the fade (ended at $fadeEnd): $catchUpAt ${trace.filter { it.startsWith("catch-up") }}",
+            catchUpAt.all { it >= fadeEnd + BikeControl.CATCH_UP_HOLD_MS })
     }
 
-    @Test fun anUpwardCatchUpNeverRisesMoreThanTheCap() {
-        val start = steadyThenCadence(65f, 1f)
-        // The trim usually gets there first (the 5 s average must settle near 65 rpm before a catch-up); any that fires is capped.
-        val ups = trace.filter { it.startsWith("catch-up") }.map { Regex("level=([0-9]+).*jump to=([0-9]+)").find(it)!!.groupValues }
-        assertTrue("rose past the cap from $start: $ups", ups.all { it[2].toInt() - it[1].toInt() <= BikeControl.CATCH_UP_MAX_RISE_LEVELS })
+    @Test fun anUpwardCatchUpIsCappedAtFiveLevels() {
+        // A slow trim (lowest gain) leaves a big miss after a sudden drop to 62 rpm at 300 W, so the catch-up comes, wanting
+        // well over five levels up.
+        control.tune(2, .001f)
+        steadyThenCadence(62f, .5f, watts = 300)
+        val ups = trace.filter { it.startsWith("catch-up") }.map { Regex("level=([0-9]+).*model=([0-9]+) jump to=([0-9]+)").find(it)!!.groupValues }
+        assertEquals("expected one upward catch-up: $ups", 1, ups.size)
+        val (from, model, to) = Triple(ups[0][1].toInt(), ups[0][2].toInt(), ups[0][3].toInt())
+        assertTrue("model wanted only ${model - from} levels: $ups", model - from > BikeControl.CATCH_UP_MAX_RISE_LEVELS)
+        assertEquals("not capped: $ups", from + BikeControl.CATCH_UP_MAX_RISE_LEVELS, to)
     }
 
     @Test fun aGrindingRiderGetsNoUpwardCatchUp() {
