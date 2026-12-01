@@ -202,9 +202,16 @@ class BikeControl(
         expectedResistance = null
         filteredPower = null
         clearFeedForward()
+        resetTrimMemory()
         mutableState.value = state.value.copy(mode = ControlMode.Manual, shiftOffset = 0, message = reason, externalControl = null,
             targetResistance = sample?.resistance ?: state.value.targetResistance,
             permissionLostCount = state.value.permissionLostCount + if (lostPermission) 1 else 0)
+    }
+    /** A new ERG session starts with no trim history: no dwell from an old write, no level to avoid stepping back to. */
+    private fun resetTrimMemory() {
+        lastTrimWriteAt = 0L
+        trimSmallMiss = false
+        trimLeftLevel = -1; trimLeftMiss = 0f; trimLeftTarget = 0; trimLeftAt = 0L
     }
     @Synchronized fun disconnect(client: String) { if (owner == client) stop("Controller disconnected") }
     @Synchronized fun disconnectTransport(prefix: String) { if (owner?.startsWith(prefix) == true) stop("Controller disconnected") }
@@ -223,6 +230,7 @@ class BikeControl(
             feedForwardUntil = 0L
             feedForwardArrivalPending = false
             rampLevel = null
+            resetTrimMemory()
             mutableState.value = state.value.copy(mode = mode, shiftOffset = 0)
         }
         mutableState.value = state.value.copy(message = "${mode.name} active")
