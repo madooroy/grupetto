@@ -124,6 +124,10 @@ class BikeControl(
     private var waitingTarget: Int? = null
     private var waitSince = 0L
     private var targetChangedAt = 0L
+    /** The target whose one catch-up jump is spent (or that jumped when it arrived); see CATCH_UP_HOLD_MS. */
+    private var catchUpTarget: Int? = null
+    /** Since when the trim has missed by a catch-up-sized margin (0 = not missing). */
+    private var catchUpMissSince = 0L
 
     /**
      * Debug trace of what ERG control sees and decides: controller commands, target changes
@@ -406,20 +410,10 @@ class BikeControl(
                             abs(targetWatts - measured) < FEED_FORWARD_MIN_WATTS -> "trim(small change)"
                             else -> "trim(no model)"
                         })
+                    catchUpTarget = if (level != null) targetWatts else null
+                    catchUpMissSince = 0L
                     if (level != null) {
-                        feedForwardLevel = level.toFloat()
-                        feedForwardUntil = clock() + FEED_FORWARD_SETTLE_MS
-                        feedForwardArrivalPending = true
-                        feedForwardDeadline = clock() + FEED_FORWARD_MAX_MS
-                        filteredPower = null
-                        lastFiltered = null; lastError = null; lastBand = null
-                        rampLevel = reading.resistance.toFloat()
-                        rampUp = level >= reading.resistance
-                        rampExtreme = null
-                        againstSamples = 0
-                        rampTime = clock() - RAMP_TICK_MS
-                        rampOffSince = 0L
-                        rampTick(reading)
+                        startJump(level, reading)
                         return
                     } else {
                         feedForwardUntil = 0L
@@ -456,6 +450,24 @@ class BikeControl(
                     // After a level change the reading needs a moment (2 s filter, ~0.4 s report lag) before it
                     // shows that level: a trim stepping again on the old reading went 42->43->44 within a second and
                     // never tried 43 (Nov 29, 165 W after the Pause). Big misses still act at once.
+                    // A target that arrived as a "small change" can still end up far off: on Dec 1 the 165 W start
+                    // came 4 s into pedaling at 75 rpm on level 48 (163 W), cadence went on to 88 rpm, and the trim took
+                    // 23 s to walk 48 -> 42. Once cadence is steady and the miss has held CATCH_UP_HOLD_MS, jump once
+                    // to the modeled level, as a big target change would have.
+                    val bigMiss = abs(error) >= FEED_FORWARD_MIN_WATTS && abs(error) > CATCH_UP_MIN_LEVELS * wattsPerLevel
+                    if (catchUpTarget == targetWatts || external != null || spinningUp() ||
+                        (cadenceAverage ?: 0f) < MODEL_MIN_CADENCE || !bigMiss) catchUpMissSince = 0L
+                    else if (catchUpMissSince == 0L) catchUpMissSince = clock()
+                    else if (clock() - catchUpMissSince >= CATCH_UP_HOLD_MS) {
+                        catchUpTarget = targetWatts
+                        catchUpMissSince = 0L
+                        val modeled = powerModel.nearestLevelFor(targetWatts.toFloat(), cadence)?.coerceAtMost(FEED_FORWARD_MAX_LEVEL)
+                        // Only a jump the way the miss points, and more than a trim step away.
+                        val catchUp = modeled?.takeIf { (it - reading.resistance) * error > 0 && abs(it - reading.resistance) >= 2 }
+                        trace?.invoke("catch-up target=$targetWatts filt=${f1(power)} err=${f1(error)} level=${reading.resistance}" +
+                            " cad=${f1(cadence)} action=" + (catchUp?.let { "jump to=$it rate=${state.value.rampRate}/s" } ?: "trim(model at=$modeled)"))
+                        if (catchUp != null) { startJump(catchUp, reading); return }
+                    }
                     trimSmallMiss = abs(error) < TRIM_DWELL_MAX_LEVELS * wattsPerLevel
                     val dwell = clock() - lastTrimWriteAt < TRIM_DWELL_MS && trimSmallMiss
                     requestedResistance + if (abs(error) <= band || dwell) 0f
@@ -506,6 +518,23 @@ class BikeControl(
             expectedResistance = next
             commandTime = clock()
         }
+    }
+
+    /** Ramp to the modeled [level], then hold it while the rider and the reading settle. */
+    private fun startJump(level: Int, reading: BikeSample) {
+        feedForwardLevel = level.toFloat()
+        feedForwardUntil = clock() + FEED_FORWARD_SETTLE_MS
+        feedForwardArrivalPending = true
+        feedForwardDeadline = clock() + FEED_FORWARD_MAX_MS
+        filteredPower = null
+        lastFiltered = null; lastError = null; lastBand = null
+        rampLevel = reading.resistance.toFloat()
+        rampUp = level >= reading.resistance
+        rampExtreme = null
+        againstSamples = 0
+        rampTime = clock() - RAMP_TICK_MS
+        rampOffSince = 0L
+        rampTick(reading)
     }
 
     /**
@@ -715,6 +744,10 @@ class BikeControl(
         // After a trim step, the reading settles this long before the trim acts again (misses under 2 levels).
         const val TRIM_DWELL_MS = 2500L
         const val TRIM_DWELL_MAX_LEVELS = 2f
+        // A miss this many levels wide (and at least FEED_FORWARD_MIN_WATTS), held this long with cadence steady,
+        // gets one modeled jump per target; smaller ones are left to the trim.
+        const val CATCH_UP_MIN_LEVELS = 1.5f
+        const val CATCH_UP_HOLD_MS = 1500L
         // How long the trim remembers the level it stepped away from, before it may step back on an equal or smaller miss.
         const val TRIM_REVERSAL_MS = 60_000L
         const val CADENCE_AVERAGE_S = 5f
