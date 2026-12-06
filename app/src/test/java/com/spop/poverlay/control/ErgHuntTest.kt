@@ -56,8 +56,9 @@ class ErgHuntTest {
             target(355); ride(3, 100f); val landed = level; ride(27, 100f); val held = level
             target(165); ride(30, 92f); landed to held
         }
-        assertTrue("first effort lands heavy: $landings", landings[0].first > landings[0].second)
-        assertTrue("later efforts land where they hold: $landings", landings.drop(1).all { it.first == it.second })
+        // The first, sized from the 92 rpm float, is re-planned from the live 100 rpm within the settle window; later
+        // ones are sized from the 100 rpm held there. By 3 s all sit where they hold.
+        assertTrue("efforts land where they hold: $landings", landings.all { it.first == it.second })
     }
 
     /** A bike whose levels 42/43/44 give 155/164/172 W at 90 rpm (Nov 29 after the Pause), reading 0.4 s late. */
